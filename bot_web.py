@@ -23,12 +23,6 @@ def health():
 
 
 # ---------- источники данных ----------
-def _coingecko_price():
-    r = requests.get("https://api.coingecko.com/api/v3/simple/price",
-                     params={"ids": "bitcoin", "vs_currencies": "usd"}, timeout=15)
-    return float(r.json()["bitcoin"]["usd"])
-
-
 def _kraken_price():
     r = requests.get("https://api.kraken.com/0/public/Ticker",
                      params={"pair": "XBTUSD"}, timeout=15)
@@ -37,10 +31,21 @@ def _kraken_price():
     return float(j[k]["c"][0])
 
 
+def _coingecko_price():
+    r = requests.get("https://api.coingecko.com/api/v3/simple/price",
+                     params={"ids": "bitcoin", "vs_currencies": "usd"}, timeout=15)
+    return float(r.json()["bitcoin"]["usd"])
+
+
+def _bitstamp_price():
+    r = requests.get("https://www.bitstamp.net/api/v2/ticker/btcusd/", timeout=15)
+    return float(r.json()["last"])
+
+
 def get_btc_usd():
     if time.time() - _cache["price"]["t"] < 30 and _cache["price"]["v"]:
         return _cache["price"]["v"]
-    for fn in (_coingecko_price, _kraken_price):
+    for fn in (_kraken_price, _coingecko_price, _bitstamp_price):
         try:
             v = fn()
             if v and v > 0:
@@ -72,21 +77,46 @@ def get_drop_info():
     """(текущая, максимум за 150 дней, падение %)"""
     if time.time() - _cache["drop"]["t"] < 900 and _cache["drop"]["v"]:
         return _cache["drop"]["v"]
+    mx = None
+    # 1) Kraken: дневные свечи, до 720 дней
     try:
-        r = requests.get("https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
-                         params={"vs_currency": "usd", "days": 150, "interval": "daily"},
-                         timeout=25)
-        prices = [p[1] for p in r.json()["prices"] if p[1]]
-        if not prices:
-            raise ValueError("empty")
-        mx = max(prices)
-        cur = get_btc_usd() or prices[-1]
-        res = (cur, mx, (mx - cur) / mx * 100)
-        _cache["drop"] = {"t": time.time(), "v": res}
-        return res
+        r = requests.get("https://api.kraken.com/0/public/OHLC",
+                         params={"pair": "XBTUSD", "interval": 1440}, timeout=20)
+        rows = r.json()["result"]
+        rows = [v for k, v in rows.items() if isinstance(v, list)][0]
+        rows = rows[-150:]
+        if rows:
+            mx = max(float(row[2]) for row in rows)
     except Exception as e:
-        print("drop source failed:", e)
+        print("kraken ohlc failed:", e)
+    # 2) Bitstamp
+    if not mx:
+        try:
+            r = requests.get("https://www.bitstamp.net/api/v2/ohlc/btcusd/",
+                             params={"step": 86400, "limit": 150}, timeout=20)
+            rows = r.json()["data"]["ohlc"]
+            if rows:
+                mx = max(float(row["high"]) for row in rows)
+        except Exception as e:
+            print("bitstamp ohlc failed:", e)
+    # 3) CoinGecko
+    if not mx:
+        try:
+            r = requests.get("https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
+                             params={"vs_currency": "usd", "days": 150},
+                             timeout=25)
+            prices = [p[1] for p in r.json()["prices"] if p[1]]
+            if prices:
+                mx = max(prices)
+        except Exception as e:
+            print("coingecko chart failed:", e)
+
+    cur = get_btc_usd()
+    if not mx or not cur:
         return _cache["drop"]["v"] or (None, None, None)
+    res = (cur, mx, (mx - cur) / mx * 100)
+    _cache["drop"] = {"t": time.time(), "v": res}
+    return res
 
 
 # ---------- хранилище ----------
