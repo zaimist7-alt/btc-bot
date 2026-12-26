@@ -5,6 +5,11 @@ PORT = int(os.getenv("PORT", "10000"))
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 FILE = "/tmp/prices.json"
 
+# постоянное хранилище (Upstash Redis REST), необязательно
+KV_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
+KV_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+KV_KEY = "btc_bot_state"
+
 app = Flask(__name__)
 data = {}
 lock = threading.Lock()
@@ -120,21 +125,48 @@ def get_drop_info():
 
 
 # ---------- хранилище ----------
+def kv_ready():
+    return bool(KV_URL and KV_TOKEN)
+
+
+def kv_cmd(cmd):
+    r = requests.post(KV_URL, headers={"Authorization": f"Bearer {KV_TOKEN}"},
+                      json=cmd, timeout=15)
+    return r.json()
+
+
 def load():
     global data
+    data = {}
+    if kv_ready():
+        try:
+            res = kv_cmd(["GET", KV_KEY]).get("result")
+            if res:
+                data = json.loads(res)
+                print("state loaded from upstash:", len(data), "users")
+                return
+        except Exception as e:
+            print("kv load failed:", e)
     try:
         with open(FILE) as f:
             data = json.load(f)
+            print("state loaded from local file")
     except Exception:
         data = {}
 
 
 def save():
+    blob = json.dumps(data, ensure_ascii=False)
     try:
         with open(FILE, "w") as f:
-            json.dump(data, f)
+            f.write(blob)
     except Exception:
         pass
+    if kv_ready():
+        try:
+            kv_cmd(["SET", KV_KEY, blob])
+        except Exception as e:
+            print("kv save failed:", e)
 
 
 def send(chat_id, text):
@@ -193,10 +225,11 @@ def handle(chat_id, text):
 
     elif text == "/status":
         buy = data.get(cid, {}).get("buy_rub")
+        mode = "облако ☁️" if kv_ready() else "память (сбросится при перезапуске)"
         if buy:
-            send(chat_id, f"Твоя цена покупки: {buy:,.0f} ₽")
+            send(chat_id, f"Твоя цена покупки: {buy:,.0f} ₽\nХранилище: {mode}")
         else:
-            send(chat_id, "Цена покупки не задана. Напиши число, например: 6500000")
+            send(chat_id, f"Цена покупки не задана. Напиши число, например: 6500000\nХранилище: {mode}")
 
     else:
         try:
