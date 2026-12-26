@@ -4,13 +4,12 @@ from flask import Flask
 PORT = int(os.getenv("PORT", "10000"))
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 FILE = "/tmp/prices.json"
-PRICE_API = "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT"
-KLINES_API = "https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=150"
-RATE_API = "https://www.cbr-xml-daily.ru/daily_json.js"
 
 app = Flask(__name__)
 data = {}
 lock = threading.Lock()
+
+_cache = {"price": {"t": 0, "v": None}, "drop": {"t": 0, "v": None}}
 
 
 @app.route("/")
@@ -23,19 +22,41 @@ def health():
     return "ok"
 
 
+# ---------- источники данных ----------
+def _coingecko_price():
+    r = requests.get("https://api.coingecko.com/api/v3/simple/price",
+                     params={"ids": "bitcoin", "vs_currencies": "usd"}, timeout=15)
+    return float(r.json()["bitcoin"]["usd"])
+
+
+def _kraken_price():
+    r = requests.get("https://api.kraken.com/0/public/Ticker",
+                     params={"pair": "XBTUSD"}, timeout=15)
+    j = r.json()["result"]
+    k = list(j.keys())[0]
+    return float(j[k]["c"][0])
+
+
 def get_btc_usd():
-    try:
-        r = requests.get(PRICE_API, timeout=10)
-        return float(r.json()["price"])
-    except Exception:
-        return None
+    if time.time() - _cache["price"]["t"] < 30 and _cache["price"]["v"]:
+        return _cache["price"]["v"]
+    for fn in (_coingecko_price, _kraken_price):
+        try:
+            v = fn()
+            if v and v > 0:
+                _cache["price"] = {"t": time.time(), "v": v}
+                return v
+        except Exception as e:
+            print("price source failed:", e)
+    return _cache["price"]["v"]
 
 
 def get_rate():
     try:
-        r = requests.get(RATE_API, timeout=10)
+        r = requests.get("https://www.cbr-xml-daily.ru/daily_json.js", timeout=15)
         return float(r.json()["Valute"]["USD"]["Value"])
-    except Exception:
+    except Exception as e:
+        print("cbr failed:", e)
         return None
 
 
@@ -48,16 +69,27 @@ def get_btc_rub():
 
 
 def get_drop_info():
+    """(текущая, максимум за 150 дней, падение %)"""
+    if time.time() - _cache["drop"]["t"] < 900 and _cache["drop"]["v"]:
+        return _cache["drop"]["v"]
     try:
-        r = requests.get(KLINES_API, timeout=15)
-        klines = r.json()
-        mx = max(float(k[2]) for k in klines)
-        cur = float(klines[-1][4])
-        return cur, mx, (mx - cur) / mx * 100
-    except Exception:
-        return None, None, None
+        r = requests.get("https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
+                         params={"vs_currency": "usd", "days": 150, "interval": "daily"},
+                         timeout=25)
+        prices = [p[1] for p in r.json()["prices"] if p[1]]
+        if not prices:
+            raise ValueError("empty")
+        mx = max(prices)
+        cur = get_btc_usd() or prices[-1]
+        res = (cur, mx, (mx - cur) / mx * 100)
+        _cache["drop"] = {"t": time.time(), "v": res}
+        return res
+    except Exception as e:
+        print("drop source failed:", e)
+        return _cache["drop"]["v"] or (None, None, None)
 
 
+# ---------- хранилище ----------
 def load():
     global data
     try:
@@ -83,18 +115,19 @@ def send(chat_id, text):
         print("send error:", e)
 
 
+# ---------- логика ----------
 def check_drop(chat_id, force=False):
     cur, mx, drop = get_drop_info()
-    if cur is None:
-        if force:
-            send(chat_id, "Не смог получить данные за 5 месяцев")
-        return
-    rub, usd, rate = get_btc_rub()
     cid = str(chat_id)
     info = data.setdefault(cid, {})
+    if cur is None or mx is None:
+        if force:
+            send(chat_id, "Не смог получить данные за 5 месяцев, попробуй позже")
+        return
+    rub, usd, rate = get_btc_rub()
     if drop >= 50:
         if force or not info.get("drop_notified"):
-            txt = f"📉 Падение за 5 мес: {drop:.0f}%\nМакс: ${mx:,.0f}\nСейчас: ${cur:,.0f}"
+            txt = f"📉 Падение за 5 мес: {drop:.0f}%\nМаксимум: ${mx:,.0f}\nСейчас: ${cur:,.0f}"
             if rub:
                 txt += f"\nВ рублях: {rub:,.0f} ₽ (курс {rate:.2f})"
             send(chat_id, txt)
@@ -102,7 +135,7 @@ def check_drop(chat_id, force=False):
             save()
     else:
         if force:
-            txt = f"За 5 мес: макс ${mx:,.0f}, сейчас ${cur:,.0f}\nПадение: {drop:.0f}% (порог 50%)"
+            txt = f"За 5 мес:\nМаксимум: ${mx:,.0f}\nСейчас: ${cur:,.0f}\nПадение: {drop:.0f}% (порог 50%)"
             if rub:
                 txt += f"\nВ рублях: {rub:,.0f} ₽"
             send(chat_id, txt)
@@ -123,7 +156,7 @@ def handle(chat_id, text):
         if rub:
             send(chat_id, f"BTC сейчас:\n${usd:,.0f}\n{rub:,.0f} ₽\nКурс USD/RUB: {rate:.2f}")
         else:
-            send(chat_id, "Не смог получить цену, попробуй ещё раз")
+            send(chat_id, "Не смог получить цену, попробуй ещё раз через минуту")
 
     elif text == "/drop":
         check_drop(chat_id, force=True)
