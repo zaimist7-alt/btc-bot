@@ -17,7 +17,8 @@ BUY_AGO_TXT = f"{BUY_PERIOD_TXT} назад"
 BUY_MODE_NAMES = {"avg": "средняя", "min": "минимум", "ago": f"цена {BUY_AGO_TXT}"}
 
 # ---------- кнопки меню ----------
-BTN_BUY = "🛒 Купить"
+BTN_BUY = "🛒 Купил"
+BTN_BUY_OLD = "🛒 Купить"         # старая кнопка, для совместимости
 BTN_SELL = "💰 Продал"
 BTN_STATUS = "📊 Статус"
 BTN_PRICE = "💲 Цена"
@@ -38,6 +39,7 @@ SELL_CONFIRM_KEYBOARD = {
 }
 BUTTON_COMMANDS = {
     BTN_BUY: "/buy",
+    BTN_BUY_OLD: "/buy",
     BTN_SELL: "/sell",
     BTN_STATUS: "/status",
     BTN_PRICE: "/price",
@@ -365,7 +367,7 @@ def do_bought(chat_id, price):
     info["pending"] = None
     info["pending_sell_price"] = None
     save()
-    txt = f"✅ Покупка записана: {price:,.0f} ₽\nПороги продажи:"
+    txt = f"✅ Купил по {price:,.0f} ₽. Записал.\nПороги продажи:"
     for level in SELL_TARGETS:
         txt += f"\n• +{level}% → {price * (1 + level / 100.0):,.0f} ₽"
     rub, usd, rate = get_btc_rub()
@@ -474,7 +476,7 @@ def handle(chat_id, text):
                       "6) /drop — падение за 5 месяцев на 50%+\n"
                       "7) /price — цена в ₽ и $\n"
                       "8) /status — что сохранено\n"
-                      "9) Кнопки меню внизу чата: 🛒 Купить, 💰 Продал, 📊 Статус, 💲 Цена, 📉 Падение, ❓ Команды")
+                      "9) Кнопки меню внизу чата: 🛒 Купил, 💰 Продал, 📊 Статус, 💲 Цена, 📉 Падение, ❓ Команды")
 
     elif cmd == "/help":
         send(chat_id, HELP_TEXT)
@@ -492,8 +494,8 @@ def handle(chat_id, text):
     elif cmd == "/buy":
         info["pending"] = "buy"
         save()
-        send(chat_id, "Введи цену покупки в рублях (например: 4282770). "
-                      "Или нажми /bought — куплю по текущей цене.")
+        send(chat_id, "Введи цену, по которой ты купил, в рублях (например: 4282770). "
+                      "Или нажми /bought — запишу по текущей цене.")
 
     elif cmd == "/sell":
         if not info.get("buy_rub"):
@@ -503,7 +505,7 @@ def handle(chat_id, text):
         else:
             info["pending"] = "sell"
             save()
-            send(chat_id, "Введи цену продажи в рублях (по которой продал).")
+            send(chat_id, "Введи цену, по которой ты продал, в рублях.")
 
     elif cmd == "/bought" or cmd.startswith("/bought "):
         parts = cmd.split(maxsplit=1)
