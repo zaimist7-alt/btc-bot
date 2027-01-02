@@ -16,6 +16,45 @@ BUY_PERIOD_TXT = f"{BUY_DAYS // 30} месяцев ({BUY_DAYS} дней)"
 BUY_AGO_TXT = f"{BUY_PERIOD_TXT} назад"
 BUY_MODE_NAMES = {"avg": "средняя", "min": "минимум", "ago": f"цена {BUY_AGO_TXT}"}
 
+# ---------- кнопки меню ----------
+BTN_BUY = "🛒 Купить"
+BTN_SELL = "💰 Продал"
+BTN_STATUS = "📊 Статус"
+BTN_PRICE = "💲 Цена"
+BTN_DROP = "📉 Падение"
+BTN_HELP = "❓ Команды"
+BTN_SELL_YES = "✅ Да, продал"
+BTN_SELL_NO = "✖️ Отмена"
+
+MENU_ROWS = [
+    [{"text": BTN_BUY}, {"text": BTN_SELL}],
+    [{"text": BTN_STATUS}, {"text": BTN_PRICE}],
+    [{"text": BTN_DROP}, {"text": BTN_HELP}],
+]
+KEYBOARD = {"keyboard": MENU_ROWS, "resize_keyboard": True}
+SELL_CONFIRM_KEYBOARD = {
+    "keyboard": [[{"text": BTN_SELL_YES}, {"text": BTN_SELL_NO}]] + MENU_ROWS,
+    "resize_keyboard": True,
+}
+BUTTON_COMMANDS = {
+    BTN_BUY: "/buy",
+    BTN_SELL: "/sell",
+    BTN_STATUS: "/status",
+    BTN_PRICE: "/price",
+    BTN_DROP: "/drop",
+    BTN_HELP: "/help",
+}
+HELP_TEXT = (
+    "Команды бота:\n"
+    f"{BTN_PRICE} — цена BTC сейчас ($ и ₽)\n"
+    f"{BTN_STATUS} — твоя покупка, прибыль % и пороги продажи\n"
+    f"{BTN_DROP} — насколько BTC упал за {DROP_DAYS} дней от максимума\n"
+    f"{BTN_BUY} — ввести цену покупки (или /bought — по текущей)\n"
+    f"{BTN_SELL} — ввести цену продажи и подтвердить\n"
+    "/sold — продал без указания цены\n"
+    "Можно также просто написать число — это цена покупки в рублях."
+)
+
 # постоянное хранилище (Upstash Redis REST), необязательно
 KV_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
 KV_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
@@ -208,10 +247,10 @@ def save():
             print("kv save failed:", e)
 
 
-def send(chat_id, text):
+def send(chat_id, text, reply_markup=KEYBOARD):
     try:
         requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                      json={"chat_id": chat_id, "text": text}, timeout=10)
+                      json={"chat_id": chat_id, "text": text, "reply_markup": reply_markup}, timeout=10)
     except Exception as e:
         print("send error:", e)
 
@@ -222,12 +261,16 @@ def new_tp():
 
 
 def ensure_user(cid):
-    """Словарь пользователя с полями buy_notified и tp_notified (в т.ч. для старых записей)."""
+    """Словарь пользователя с полями buy_notified, tp_notified, pending (в т.ч. для старых записей)."""
     info = data.setdefault(str(cid), {})
     if not isinstance(info, dict):
         info = {}
         data[str(cid)] = info
     info.setdefault("buy_notified", False)
+    info.setdefault("pending", None)
+    info.setdefault("pending_sell_price", None)
+    if info.get("pending") not in (None, "buy", "sell", "sell_confirm"):
+        info["pending"] = None
     tp = info.setdefault("tp_notified", {})
     if not isinstance(tp, dict):
         tp = {}
@@ -314,11 +357,13 @@ def parse_price(text):
 
 
 def do_bought(chat_id, price):
-    """Записать цену покупки (₽), сбросить флаги продаж, ответить порогами."""
+    """Записать цену покупки (₽), сбросить флаги продаж и pending, ответить порогами."""
     info = ensure_user(chat_id)
     info["buy_rub"] = price
     info["notified"] = False
     info["tp_notified"] = new_tp()
+    info["pending"] = None
+    info["pending_sell_price"] = None
     save()
     txt = f"✅ Покупка записана: {price:,.0f} ₽\nПороги продажи:"
     for level in SELL_TARGETS:
@@ -330,11 +375,95 @@ def do_bought(chat_id, price):
     send(chat_id, txt)
 
 
+def _close_deal(info):
+    """Закрыть сделку: убрать покупку, сбросить пороги/флаги/pending. Возвращает старую цену покупки."""
+    had = info.pop("buy_rub", None)
+    info["tp_notified"] = new_tp()
+    info["notified"] = False
+    info["buy_notified"] = False
+    info["pending"] = None
+    info["pending_sell_price"] = None
+    return had
+
+
+def _sold_closed_text(price):
+    return (f"✅ Продано по {price:,.0f} ₽. Сделка закрыта. "
+            f"Теперь жду сигнал покупки: цена на {BUY_DISCOUNT_PCT}% ниже средней за {BUY_DAYS // 30} месяцев.")
+
+
+def confirm_sell(chat_id):
+    """Кнопка «✅ Да, продал»: закрыть сделку по сохранённой pending_sell_price."""
+    info = ensure_user(chat_id)
+    price = info.get("pending_sell_price")
+    if info.get("pending") != "sell_confirm" or not price or not info.get("buy_rub"):
+        info["pending"] = None
+        info["pending_sell_price"] = None
+        save()
+        send(chat_id, "Нет продажи для подтверждения. Нажми 💰 Продал, чтобы продать.")
+        return
+    _close_deal(info)
+    save()
+    send(chat_id, _sold_closed_text(price))
+
+
+def cancel_sell(chat_id):
+    """Кнопка «✖️ Отмена»: сбросить подтверждение, покупка остаётся открытой."""
+    info = ensure_user(chat_id)
+    info["pending"] = None
+    info["pending_sell_price"] = None
+    save()
+    if info.get("buy_rub"):
+        send(chat_id, "Отмена. Покупка остаётся открытой.")
+    else:
+        send(chat_id, "Отмена.")
+
+
 def handle(chat_id, text):
     cid = str(chat_id)
     info = ensure_user(cid)
+    text = (text or "").strip()
 
-    if text == "/start":
+    # 1) подтверждение / отмена продажи — не сбрасывают pending
+    if text == BTN_SELL_YES:
+        confirm_sell(chat_id)
+        return
+    if text == BTN_SELL_NO:
+        cancel_sell(chat_id)
+        return
+
+    # 2) число = ввод цены (покупка или продажа, в зависимости от pending)
+    price = parse_price(text)
+    if price and price > 0:
+        if info.get("pending") == "sell":
+            buy = info.get("buy_rub")
+            if not buy:
+                info["pending"] = None
+                info["pending_sell_price"] = None
+                save()
+                send(chat_id, "У тебя нет открытой покупки")
+                return
+            info["pending_sell_price"] = price
+            info["pending"] = "sell_confirm"
+            save()
+            pct = (price - buy) / buy * 100
+            profit = price - buy
+            txt = (f"Продажа по {price:,.0f} ₽. Прибыль: {pct:+.1f}%, {profit:+,.0f} ₽ за 1 BTC. "
+                   f"Подтвердить?")
+            send(chat_id, txt, reply_markup=SELL_CONFIRM_KEYBOARD)
+            return
+        do_bought(chat_id, price)
+        return
+
+    # 3) любая команда/кнопка/текст сбрасывает pending
+    changed = info.get("pending") is not None or info.get("pending_sell_price") is not None
+    info["pending"] = None
+    info["pending_sell_price"] = None
+    if changed:
+        save()
+
+    cmd = BUTTON_COMMANDS.get(text, text)
+
+    if cmd == "/start":
         send(chat_id, "Привет!\n\n"
                       "1) Напиши цену покупки в РУБЛЯХ, например: 6500000 — сохраню её и буду следить за ростом\n"
                       "2) /bought — записать покупку по текущей цене (или /bought 6500000 — по своей цене)\n"
@@ -344,20 +473,40 @@ def handle(chat_id, text):
                       f"5) Сигналы продажи: «ты в плюсе» на +{'% / +'.join(str(x) for x in SELL_TARGETS)}%\n"
                       "6) /drop — падение за 5 месяцев на 50%+\n"
                       "7) /price — цена в ₽ и $\n"
-                      "8) /status — что сохранено")
+                      "8) /status — что сохранено\n"
+                      "9) Кнопки меню внизу чата: 🛒 Купить, 💰 Продал, 📊 Статус, 💲 Цена, 📉 Падение, ❓ Команды")
 
-    elif text == "/price":
+    elif cmd == "/help":
+        send(chat_id, HELP_TEXT)
+
+    elif cmd == "/price":
         rub, usd, rate = get_btc_rub()
         if rub:
             send(chat_id, f"BTC сейчас:\n${usd:,.0f}\n{rub:,.0f} ₽\nКурс USD/RUB: {rate:.2f}")
         else:
             send(chat_id, "Не смог получить цену, попробуй ещё раз через минуту")
 
-    elif text == "/drop":
+    elif cmd == "/drop":
         check_drop(chat_id, force=True)
 
-    elif text == "/bought" or text.startswith("/bought "):
-        parts = text.split(maxsplit=1)
+    elif cmd == "/buy":
+        info["pending"] = "buy"
+        save()
+        send(chat_id, "Введи цену покупки в рублях (например: 4282770). "
+                      "Или нажми /bought — куплю по текущей цене.")
+
+    elif cmd == "/sell":
+        if not info.get("buy_rub"):
+            info["pending"] = None
+            save()
+            send(chat_id, "У тебя нет открытой покупки")
+        else:
+            info["pending"] = "sell"
+            save()
+            send(chat_id, "Введи цену продажи в рублях (по которой продал).")
+
+    elif cmd == "/bought" or cmd.startswith("/bought "):
+        parts = cmd.split(maxsplit=1)
         arg = parts[1].strip() if len(parts) > 1 else ""
         if arg:
             price = parse_price(arg)
@@ -372,19 +521,31 @@ def handle(chat_id, text):
             price = rub
         do_bought(chat_id, price)
 
-    elif text == "/sold":
-        had = info.pop("buy_rub", None)
-        info["tp_notified"] = new_tp()
-        info["notified"] = False
-        info["buy_notified"] = False
-        save()
-        if had:
-            send(chat_id, f"✅ Продажа записана (покупка была {had:,.0f} ₽).\n"
-                          "Цена покупки убрана, пороги и уведомления сброшены — жду сигнал на покупку.")
+    elif cmd == "/sold" or cmd.startswith("/sold "):
+        parts = cmd.split(maxsplit=1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if arg:
+            # /sold 4500000 — продажа по цене сразу, без окна подтверждения
+            price = parse_price(arg)
+            if not price or price <= 0:
+                send(chat_id, "Напиши цену продажи в рублях, например: /sold 4500000")
+                return
+            if not info.get("buy_rub"):
+                send(chat_id, "У тебя нет открытой покупки")
+                return
+            _close_deal(info)
+            save()
+            send(chat_id, _sold_closed_text(price))
         else:
-            send(chat_id, "Цена покупки не была задана. Пороги и уведомления сброшены.")
+            had = _close_deal(info)
+            save()
+            if had:
+                send(chat_id, f"✅ Продажа записана (покупка была {had:,.0f} ₽).\n"
+                              "Цена покупки убрана, пороги и уведомления сброшены — жду сигнал на покупку.")
+            else:
+                send(chat_id, "Цена покупки не была задана. Пороги и уведомления сброшены.")
 
-    elif text == "/status":
+    elif cmd == "/status":
         buy = info.get("buy_rub")
         mode = "облако ☁️" if kv_ready() else "память (сбросится при перезапуске)"
         lines = []
@@ -412,11 +573,7 @@ def handle(chat_id, text):
         send(chat_id, "\n".join(lines))
 
     else:
-        price = parse_price(text)
-        if price and price > 0:
-            do_bought(chat_id, price)
-        else:
-            send(chat_id, "Напиши число (цену в рублях) или /bought, /sold, /price, /drop, /status")
+        send(chat_id, "Напиши число (цену в рублях) или /bought, /sold, /price, /drop, /status")
 
 
 def check_all(rub, usd):
