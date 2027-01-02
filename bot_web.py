@@ -6,11 +6,15 @@ TOKEN = os.getenv("BOT_TOKEN", "").strip()
 FILE = "/tmp/prices.json"
 
 # ---------- настройки сигналов ----------
-BUY_DAYS = 90                    # окно истории для сигнала покупки
-BUY_MODE = "avg"                 # avg = средняя, min = минимум, ago = цена 90 дней назад
-BUY_DISCOUNT_PCT = 5             # покупать при просадке от ориентира, %
+BUY_DAYS = 180                   # окно истории для сигнала покупки (6 месяцев)
+BUY_MODE = "avg"                 # avg = средняя, min = минимум, ago = цена в начале окна
+BUY_DISCOUNT_PCT = 10            # покупать при просадке от ориентира, %
 SELL_TARGETS = (5, 10, 20)       # уровни прибыли для сигналов продажи, %
-BUY_MODE_NAMES = {"avg": "средняя", "min": "минимум", "ago": "цена 90 дней назад"}
+HISTORY_DAYS = BUY_DAYS + 10     # сколько дней истории загружать (запас для окна BUY_DAYS)
+DROP_DAYS = 150                  # окно для /drop (падение за 5 месяцев), не связано с BUY_DAYS
+BUY_PERIOD_TXT = f"{BUY_DAYS // 30} месяцев ({BUY_DAYS} дней)"
+BUY_AGO_TXT = f"{BUY_PERIOD_TXT} назад"
+BUY_MODE_NAMES = {"avg": "средняя", "min": "минимум", "ago": f"цена {BUY_AGO_TXT}"}
 
 # постоянное хранилище (Upstash Redis REST), необязательно
 KV_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
@@ -86,14 +90,14 @@ def get_btc_rub():
 
 
 def _daily_history():
-    """Дневные свечи (ts, high, low, close) за ~150 дней, старые в начале списка."""
+    """Дневные свечи (ts, high, low, close) за ~HISTORY_DAYS дней, старые в начале списка."""
     # 1) Kraken: дневные свечи, до 720 дней
     try:
         r = requests.get("https://api.kraken.com/0/public/OHLC",
                          params={"pair": "XBTUSD", "interval": 1440}, timeout=20)
         rows = r.json()["result"]
         rows = [v for k, v in rows.items() if isinstance(v, list)][0]
-        rows = rows[-150:]
+        rows = rows[-HISTORY_DAYS:]
         if rows:
             return [(float(x[0]), float(x[2]), float(x[3]), float(x[4])) for x in rows]
     except Exception as e:
@@ -101,8 +105,8 @@ def _daily_history():
     # 2) Bitstamp
     try:
         r = requests.get("https://www.bitstamp.net/api/v2/ohlc/btcusd/",
-                         params={"step": 86400, "limit": 150}, timeout=20)
-        rows = r.json()["data"]["ohlc"][-150:]
+                         params={"step": 86400, "limit": HISTORY_DAYS}, timeout=20)
+        rows = r.json()["data"]["ohlc"][-HISTORY_DAYS:]
         if rows:
             return [(float(x["timestamp"]), float(x["high"]), float(x["low"]),
                      float(x["close"])) for x in rows]
@@ -111,7 +115,7 @@ def _daily_history():
     # 3) CoinGecko: почасовые точки -> дневные закрытия
     try:
         r = requests.get("https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
-                         params={"vs_currency": "usd", "days": 150},
+                         params={"vs_currency": "usd", "days": HISTORY_DAYS},
                          timeout=25)
         by_day = {}
         for p in r.json()["prices"]:
@@ -119,13 +123,13 @@ def _daily_history():
                 by_day[int(p[0] // 86400000)] = float(p[1])
         if by_day:
             days = [(d * 86400, px, px, px) for d, px in sorted(by_day.items())]
-            return days[-150:]
+            return days[-HISTORY_DAYS:]
     except Exception as e:
         print("coingecko chart failed:", e)
     return []
 
 
-def _stats90(history):
+def _stats_window(history):
     """Статистика за последние BUY_DAYS дней: минимум, средняя, цена в начале окна, максимум (USD)."""
     part = history[-BUY_DAYS:]
     if not part:
@@ -140,13 +144,14 @@ def _stats90(history):
 
 
 def get_drop_info():
-    """(текущая USD, максимум за 150 дней, падение %, статистика за 90 дней или None)"""
+    """(текущая USD, максимум за DROP_DAYS дней, падение %, статистика за BUY_DAYS дней или None)"""
     cached = _cache["drop"]["v"]
     if time.time() - _cache["drop"]["t"] < 900 and cached and len(cached) == 4:
         return cached
     history = _daily_history()
-    mx = max((row[1] for row in history), default=None)
-    stat = _stats90(history)
+    # максимум для /drop считаем по последним DROP_DAYS дням, как и раньше (5 месяцев)
+    mx = max((row[1] for row in history[-DROP_DAYS:]), default=None)
+    stat = _stats_window(history)
 
     cur = get_btc_usd()
     if not mx or not cur:
@@ -266,7 +271,7 @@ def check_drop(chat_id, force=False):
 
 
 def check_buy(chat_id):
-    """Сигнал покупки: цена <= ориентир за BUY_DAYS дней * (1 - BUY_DISCOUNT_PCT/100)."""
+    """Сигнал покупки: цена <= ориентир за BUY_DAYS дней (6 мес.) * (1 - BUY_DISCOUNT_PCT/100)."""
     info = ensure_user(chat_id)
     if info.get("buy_rub"):
         return
@@ -286,10 +291,10 @@ def check_buy(chat_id):
                 txt += f" / {rub:,.0f} ₽ (курс {rate:.2f})"
             txt += f"\nОриентир ({BUY_MODE_NAMES.get(BUY_MODE, BUY_MODE)}): ${ref:,.0f}"
             txt += f"\nПорог ({BUY_DISCOUNT_PCT}% ниже): ${threshold:,.0f}"
-            txt += (f"\nЗа {BUY_DAYS} дней:\n"
+            txt += (f"\nЗа {BUY_PERIOD_TXT}:\n"
                     f"• минимум: ${stat['min']:,.0f}\n"
                     f"• средняя: ${stat['avg']:,.0f}\n"
-                    f"• {BUY_DAYS} дней назад: ${stat['ago']:,.0f}\n"
+                    f"• {BUY_AGO_TXT}: ${stat['ago']:,.0f}\n"
                     f"• максимум: ${stat['max']:,.0f}\n"
                     f"Купил — /bought")
             send(chat_id, txt)
@@ -334,8 +339,8 @@ def handle(chat_id, text):
                       "1) Напиши цену покупки в РУБЛЯХ, например: 6500000 — сохраню её и буду следить за ростом\n"
                       "2) /bought — записать покупку по текущей цене (или /bought 6500000 — по своей цене)\n"
                       "3) /sold — продал: убрать цену покупки и сбросить пороги\n"
-                      f"4) Сигнал покупки: пришлю, когда цена упадёт на {BUY_DISCOUNT_PCT}%+ ниже ориентира "
-                      f"({BUY_MODE_NAMES.get(BUY_MODE, BUY_MODE)} за {BUY_DAYS} дней)\n"
+                      f"4) Сигнал покупки: пришлю, когда цена упадёт на {BUY_DISCOUNT_PCT}%+ ниже ориентира — "
+                      f"{BUY_MODE_NAMES.get(BUY_MODE, BUY_MODE)} за {BUY_PERIOD_TXT}\n"
                       f"5) Сигналы продажи: «ты в плюсе» на +{'% / +'.join(str(x) for x in SELL_TARGETS)}%\n"
                       "6) /drop — падение за 5 месяцев на 50%+\n"
                       "7) /price — цена в ₽ и $\n"
@@ -401,7 +406,7 @@ def handle(chat_id, text):
                 ref = stat.get(BUY_MODE) or stat.get("avg")
                 thr = ref * (1 - BUY_DISCOUNT_PCT / 100.0)
                 st = "уже отправлен" if info.get("buy_notified") else "ждём"
-                lines.append(f"Сигнал покупки ({BUY_MODE_NAMES.get(BUY_MODE, BUY_MODE)} за {BUY_DAYS} дн.): "
+                lines.append(f"Сигнал покупки: {BUY_MODE_NAMES.get(BUY_MODE, BUY_MODE)} за {BUY_PERIOD_TXT} — "
                              f"${ref:,.0f}, порог ${thr:,.0f} (−{BUY_DISCOUNT_PCT}%) — {st}")
         lines.append(f"Хранилище: {mode}")
         send(chat_id, "\n".join(lines))
