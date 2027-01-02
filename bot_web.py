@@ -5,6 +5,13 @@ PORT = int(os.getenv("PORT", "10000"))
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 FILE = "/tmp/prices.json"
 
+# ---------- настройки сигналов ----------
+BUY_DAYS = 90                    # окно истории для сигнала покупки
+BUY_MODE = "avg"                 # avg = средняя, min = минимум, ago = цена 90 дней назад
+BUY_DISCOUNT_PCT = 5             # покупать при просадке от ориентира, %
+SELL_TARGETS = (5, 10, 20)       # уровни прибыли для сигналов продажи, %
+BUY_MODE_NAMES = {"avg": "средняя", "min": "минимум", "ago": "цена 90 дней назад"}
+
 # постоянное хранилище (Upstash Redis REST), необязательно
 KV_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
 KV_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
@@ -78,11 +85,8 @@ def get_btc_rub():
     return None, None, None
 
 
-def get_drop_info():
-    """(текущая, максимум за 150 дней, падение %)"""
-    if time.time() - _cache["drop"]["t"] < 900 and _cache["drop"]["v"]:
-        return _cache["drop"]["v"]
-    mx = None
+def _daily_history():
+    """Дневные свечи (ts, high, low, close) за ~150 дней, старые в начале списка."""
     # 1) Kraken: дневные свечи, до 720 дней
     try:
         r = requests.get("https://api.kraken.com/0/public/OHLC",
@@ -91,35 +95,63 @@ def get_drop_info():
         rows = [v for k, v in rows.items() if isinstance(v, list)][0]
         rows = rows[-150:]
         if rows:
-            mx = max(float(row[2]) for row in rows)
+            return [(float(x[0]), float(x[2]), float(x[3]), float(x[4])) for x in rows]
     except Exception as e:
         print("kraken ohlc failed:", e)
     # 2) Bitstamp
-    if not mx:
-        try:
-            r = requests.get("https://www.bitstamp.net/api/v2/ohlc/btcusd/",
-                             params={"step": 86400, "limit": 150}, timeout=20)
-            rows = r.json()["data"]["ohlc"]
-            if rows:
-                mx = max(float(row["high"]) for row in rows)
-        except Exception as e:
-            print("bitstamp ohlc failed:", e)
-    # 3) CoinGecko
-    if not mx:
-        try:
-            r = requests.get("https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
-                             params={"vs_currency": "usd", "days": 150},
-                             timeout=25)
-            prices = [p[1] for p in r.json()["prices"] if p[1]]
-            if prices:
-                mx = max(prices)
-        except Exception as e:
-            print("coingecko chart failed:", e)
+    try:
+        r = requests.get("https://www.bitstamp.net/api/v2/ohlc/btcusd/",
+                         params={"step": 86400, "limit": 150}, timeout=20)
+        rows = r.json()["data"]["ohlc"][-150:]
+        if rows:
+            return [(float(x["timestamp"]), float(x["high"]), float(x["low"]),
+                     float(x["close"])) for x in rows]
+    except Exception as e:
+        print("bitstamp ohlc failed:", e)
+    # 3) CoinGecko: почасовые точки -> дневные закрытия
+    try:
+        r = requests.get("https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
+                         params={"vs_currency": "usd", "days": 150},
+                         timeout=25)
+        by_day = {}
+        for p in r.json()["prices"]:
+            if p[1]:
+                by_day[int(p[0] // 86400000)] = float(p[1])
+        if by_day:
+            days = [(d * 86400, px, px, px) for d, px in sorted(by_day.items())]
+            return days[-150:]
+    except Exception as e:
+        print("coingecko chart failed:", e)
+    return []
+
+
+def _stats90(history):
+    """Статистика за последние BUY_DAYS дней: минимум, средняя, цена в начале окна, максимум (USD)."""
+    part = history[-BUY_DAYS:]
+    if not part:
+        return None
+    closes = [row[3] for row in part]
+    return {
+        "min": min(row[2] for row in part),
+        "avg": sum(closes) / len(closes),
+        "ago": closes[0],
+        "max": max(row[1] for row in part),
+    }
+
+
+def get_drop_info():
+    """(текущая USD, максимум за 150 дней, падение %, статистика за 90 дней или None)"""
+    cached = _cache["drop"]["v"]
+    if time.time() - _cache["drop"]["t"] < 900 and cached and len(cached) == 4:
+        return cached
+    history = _daily_history()
+    mx = max((row[1] for row in history), default=None)
+    stat = _stats90(history)
 
     cur = get_btc_usd()
     if not mx or not cur:
-        return _cache["drop"]["v"] or (None, None, None)
-    res = (cur, mx, (mx - cur) / mx * 100)
+        return cached if cached and len(cached) == 4 else (None, None, None, None)
+    res = (cur, mx, (mx - cur) / mx * 100, stat)
     _cache["drop"] = {"t": time.time(), "v": res}
     return res
 
@@ -144,6 +176,7 @@ def load():
             if res:
                 data = json.loads(res)
                 print("state loaded from upstash:", len(data), "users")
+                _normalize_users()
                 return
         except Exception as e:
             print("kv load failed:", e)
@@ -153,6 +186,7 @@ def load():
             print("state loaded from local file")
     except Exception:
         data = {}
+    _normalize_users()
 
 
 def save():
@@ -177,11 +211,36 @@ def send(chat_id, text):
         print("send error:", e)
 
 
+# ---------- состояние пользователя ----------
+def new_tp():
+    return {str(level): False for level in SELL_TARGETS}
+
+
+def ensure_user(cid):
+    """Словарь пользователя с полями buy_notified и tp_notified (в т.ч. для старых записей)."""
+    info = data.setdefault(str(cid), {})
+    if not isinstance(info, dict):
+        info = {}
+        data[str(cid)] = info
+    info.setdefault("buy_notified", False)
+    tp = info.setdefault("tp_notified", {})
+    if not isinstance(tp, dict):
+        tp = {}
+        info["tp_notified"] = tp
+    for level in SELL_TARGETS:
+        tp.setdefault(str(level), False)
+    return info
+
+
+def _normalize_users():
+    for cid in list(data.keys()):
+        ensure_user(cid)
+
+
 # ---------- логика ----------
 def check_drop(chat_id, force=False):
-    cur, mx, drop = get_drop_info()
-    cid = str(chat_id)
-    info = data.setdefault(cid, {})
+    cur, mx, drop, _ = get_drop_info()
+    info = ensure_user(chat_id)
     if cur is None or mx is None:
         if force:
             send(chat_id, "Не смог получить данные за 5 месяцев, попробуй позже")
@@ -206,12 +265,81 @@ def check_drop(chat_id, force=False):
             save()
 
 
+def check_buy(chat_id):
+    """Сигнал покупки: цена <= ориентир за BUY_DAYS дней * (1 - BUY_DISCOUNT_PCT/100)."""
+    info = ensure_user(chat_id)
+    if info.get("buy_rub"):
+        return
+    cur, mx, drop, stat = get_drop_info()
+    if cur is None or not stat:
+        return
+    ref = stat.get(BUY_MODE) or stat.get("avg")
+    if not ref:
+        return
+    threshold = ref * (1 - BUY_DISCOUNT_PCT / 100.0)
+    if cur <= threshold:
+        if not info.get("buy_notified"):
+            rub, usd, rate = get_btc_rub()
+            txt = f"🛒 Сигнал покупки: цена ниже ориентира на {BUY_DISCOUNT_PCT}%+\n"
+            txt += f"Сейчас: ${cur:,.0f}"
+            if rub:
+                txt += f" / {rub:,.0f} ₽ (курс {rate:.2f})"
+            txt += f"\nОриентир ({BUY_MODE_NAMES.get(BUY_MODE, BUY_MODE)}): ${ref:,.0f}"
+            txt += f"\nПорог ({BUY_DISCOUNT_PCT}% ниже): ${threshold:,.0f}"
+            txt += (f"\nЗа {BUY_DAYS} дней:\n"
+                    f"• минимум: ${stat['min']:,.0f}\n"
+                    f"• средняя: ${stat['avg']:,.0f}\n"
+                    f"• {BUY_DAYS} дней назад: ${stat['ago']:,.0f}\n"
+                    f"• максимум: ${stat['max']:,.0f}\n"
+                    f"Купил — /bought")
+            send(chat_id, txt)
+            info["buy_notified"] = True
+            save()
+    else:
+        if info.get("buy_notified"):
+            info["buy_notified"] = False
+            save()
+
+
+def parse_price(text):
+    try:
+        return float(text.replace("₽", "").replace(" ", "").replace(",", ".").strip())
+    except (ValueError, AttributeError):
+        return None
+
+
+def do_bought(chat_id, price):
+    """Записать цену покупки (₽), сбросить флаги продаж, ответить порогами."""
+    info = ensure_user(chat_id)
+    info["buy_rub"] = price
+    info["notified"] = False
+    info["tp_notified"] = new_tp()
+    save()
+    txt = f"✅ Покупка записана: {price:,.0f} ₽\nПороги продажи:"
+    for level in SELL_TARGETS:
+        txt += f"\n• +{level}% → {price * (1 + level / 100.0):,.0f} ₽"
+    rub, usd, rate = get_btc_rub()
+    if rub:
+        pct = (rub - price) / price * 100
+        txt += f"\nСейчас BTC: {rub:,.0f} ₽ (${usd:,.0f}) — {pct:+.1f}% к покупке"
+    send(chat_id, txt)
+
+
 def handle(chat_id, text):
     cid = str(chat_id)
-    data.setdefault(cid, {})
+    info = ensure_user(cid)
 
     if text == "/start":
-        send(chat_id, "Привет!\n\n1) Напиши цену покупки в РУБЛЯХ, например: 6500000 — напишу, когда вырастет выше\n2) /drop — падение за 5 месяцев на 50%+\n3) /price — цена в ₽ и $\n4) /status — что сохранено")
+        send(chat_id, "Привет!\n\n"
+                      "1) Напиши цену покупки в РУБЛЯХ, например: 6500000 — сохраню её и буду следить за ростом\n"
+                      "2) /bought — записать покупку по текущей цене (или /bought 6500000 — по своей цене)\n"
+                      "3) /sold — продал: убрать цену покупки и сбросить пороги\n"
+                      f"4) Сигнал покупки: пришлю, когда цена упадёт на {BUY_DISCOUNT_PCT}%+ ниже ориентира "
+                      f"({BUY_MODE_NAMES.get(BUY_MODE, BUY_MODE)} за {BUY_DAYS} дней)\n"
+                      f"5) Сигналы продажи: «ты в плюсе» на +{'% / +'.join(str(x) for x in SELL_TARGETS)}%\n"
+                      "6) /drop — падение за 5 месяцев на 50%+\n"
+                      "7) /price — цена в ₽ и $\n"
+                      "8) /status — что сохранено")
 
     elif text == "/price":
         rub, usd, rate = get_btc_rub()
@@ -223,27 +351,105 @@ def handle(chat_id, text):
     elif text == "/drop":
         check_drop(chat_id, force=True)
 
-    elif text == "/status":
-        buy = data.get(cid, {}).get("buy_rub")
-        mode = "облако ☁️" if kv_ready() else "память (сбросится при перезапуске)"
-        if buy:
-            send(chat_id, f"Твоя цена покупки: {buy:,.0f} ₽\nХранилище: {mode}")
+    elif text == "/bought" or text.startswith("/bought "):
+        parts = text.split(maxsplit=1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if arg:
+            price = parse_price(arg)
+            if not price or price <= 0:
+                send(chat_id, "Напиши цену покупки в рублях, например: /bought 6500000")
+                return
         else:
-            send(chat_id, f"Цена покупки не задана. Напиши число, например: 6500000\nХранилище: {mode}")
+            rub, usd, rate = get_btc_rub()
+            if not rub:
+                send(chat_id, "Не смог получить текущую цену — укажи её сам: /bought 6500000")
+                return
+            price = rub
+        do_bought(chat_id, price)
 
-    else:
-        try:
-            price = float(text.replace("₽", "").replace(" ", "").replace(",", ".").strip())
-            data[cid]["buy_rub"] = price
-            data[cid]["notified"] = False
-            save()
+    elif text == "/sold":
+        had = info.pop("buy_rub", None)
+        info["tp_notified"] = new_tp()
+        info["notified"] = False
+        info["buy_notified"] = False
+        save()
+        if had:
+            send(chat_id, f"✅ Продажа записана (покупка была {had:,.0f} ₽).\n"
+                          "Цена покупки убрана, пороги и уведомления сброшены — жду сигнал на покупку.")
+        else:
+            send(chat_id, "Цена покупки не была задана. Пороги и уведомления сброшены.")
+
+    elif text == "/status":
+        buy = info.get("buy_rub")
+        mode = "облако ☁️" if kv_ready() else "память (сбросится при перезапуске)"
+        lines = []
+        if buy:
+            lines.append(f"Цена покупки: {buy:,.0f} ₽")
             rub, usd, rate = get_btc_rub()
             if rub:
-                send(chat_id, f"Сохранил: {price:,.0f} ₽\nСейчас BTC: {rub:,.0f} ₽ (${usd:,.0f})\nНапишу, когда вырастет выше.")
-            else:
-                send(chat_id, f"Сохранил: {price:,.0f} ₽")
-        except ValueError:
-            send(chat_id, "Напиши число (цену в рублях) или /price, /drop, /status")
+                pct = (rub - buy) / buy * 100
+                lines.append(f"Сейчас BTC: {rub:,.0f} ₽ (${usd:,.0f}) — {pct:+.1f}% к покупке")
+            tp = info.get("tp_notified") or {}
+            lines.append("Пороги продажи:")
+            for level in SELL_TARGETS:
+                mark = "уже сообщил" if tp.get(str(level)) else "ждём"
+                lines.append(f"• +{level}% → {buy * (1 + level / 100.0):,.0f} ₽ — {mark}")
+        else:
+            lines.append("Цена покупки не задана. Напиши число, например: 6500000, или /bought")
+            _, _, _, stat = get_drop_info()
+            if stat:
+                ref = stat.get(BUY_MODE) or stat.get("avg")
+                thr = ref * (1 - BUY_DISCOUNT_PCT / 100.0)
+                st = "уже отправлен" if info.get("buy_notified") else "ждём"
+                lines.append(f"Сигнал покупки ({BUY_MODE_NAMES.get(BUY_MODE, BUY_MODE)} за {BUY_DAYS} дн.): "
+                             f"${ref:,.0f}, порог ${thr:,.0f} (−{BUY_DISCOUNT_PCT}%) — {st}")
+        lines.append(f"Хранилище: {mode}")
+        send(chat_id, "\n".join(lines))
+
+    else:
+        price = parse_price(text)
+        if price and price > 0:
+            do_bought(chat_id, price)
+        else:
+            send(chat_id, "Напиши число (цену в рублях) или /bought, /sold, /price, /drop, /status")
+
+
+def check_all(rub, usd):
+    """Один проход сигналов продажи по всем пользователям (rub — текущая цена в ₽)."""
+    for cid, info in list(data.items()):
+        info = ensure_user(cid)
+        buy = info.get("buy_rub")
+        if not buy:
+            continue
+        pct = (rub - buy) / buy * 100
+        tp = info["tp_notified"]
+        changed = False
+        # пороги прибыли +5 / +10 / +20 %
+        for level in SELL_TARGETS:
+            key = str(level)
+            if pct >= level and not tp.get(key):
+                send(cid, f"💰 Ты в плюсе: +{pct:.1f}% (цель +{level}%)!\n"
+                          f"Твоя: {buy:,.0f} ₽\nСейчас: {rub:,.0f} ₽ (${usd:,.0f})")
+                tp[key] = True
+                changed = True
+            elif pct < level - 1 and tp.get(key):
+                tp[key] = False
+                changed = True
+        # старое уведомление — только для прибыли 0–5%
+        if 0 < pct < SELL_TARGETS[0]:
+            if not info.get("notified"):
+                send(cid, f"🚀 BTC вырос выше твоей цены!\nТвоя: {buy:,.0f} ₽\n"
+                          f"Сейчас: {rub:,.0f} ₽ (${usd:,.0f})\nПрибыль: +{pct:.1f}%")
+                info["notified"] = True
+                changed = True
+        elif pct <= 0 and info.get("notified"):
+            info["notified"] = False
+            changed = True
+        if changed:
+            save()
+    for cid in list(data.keys()):
+        check_drop(cid)
+        check_buy(cid)
 
 
 def bot_loop():
@@ -274,17 +480,7 @@ def bot_loop():
                 rub, usd, rate = get_btc_rub()
                 if rub:
                     with lock:
-                        for cid, info in list(data.items()):
-                            buy = info.get("buy_rub")
-                            if buy and rub > buy and not info.get("notified"):
-                                send(cid, f"🚀 BTC вырос выше твоей цены!\nТвоя: {buy:,.0f} ₽\nСейчас: {rub:,.0f} ₽ (${usd:,.0f})")
-                                info["notified"] = True
-                                save()
-                            elif buy and rub <= buy and info.get("notified"):
-                                info["notified"] = False
-                                save()
-                        for cid in list(data.keys()):
-                            check_drop(cid)
+                        check_all(rub, usd)
             except Exception as e:
                 print("check error:", e)
 
